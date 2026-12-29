@@ -137,6 +137,59 @@ unsafe fn patched(base: usize) -> bool {
     (0..count.min(96)).any(|i| core::slice::from_raw_parts((first + 40 * i) as *const u8, 8).starts_with(b".tkeys"))
 }
 
+/// The title image base for an ASI-loaded plugin. Florida Driving Sim (FDS 0.4.0+) loads mod
+/// DLLs inside its own runner process and publishes the manually mapped title image base in
+/// `FDS_GAME_IMAGE_BASE`; other ASI hosts do not set it, so `GetModuleHandleW(NULL)` is used.
+/// Reads the variable into a stack buffer without allocating before `win::init`.
+#[cfg(feature = "asi")]
+unsafe fn asi_game_base() -> usize {
+    use truekeys_host::win::Lazy;
+    static GET_ENVIRONMENT_VARIABLE_W: Lazy = Lazy::new("kernel32.dll", "GetEnvironmentVariableW");
+    fn hex(u: u16) -> Option<usize> {
+        match u {
+            0x30..=0x39 => Some((u - 0x30) as usize),
+            0x41..=0x46 => Some((u - 0x41 + 10) as usize),
+            0x61..=0x66 => Some((u - 0x61 + 10) as usize),
+            _ => None,
+        }
+    }
+    let get = GET_ENVIRONMENT_VARIABLE_W.get();
+    if get != 0 {
+        let mut name = [0u16; 19];
+        for (dst, &src) in name.iter_mut().zip(b"FDS_GAME_IMAGE_BASE") {
+            *dst = u16::from(src);
+        }
+        let mut buf = [0u16; 64];
+        // SAFETY: GetEnvironmentVariableW(name, buffer, size); name is NUL-terminated.
+        let n = unsafe {
+            let call = core::mem::transmute::<usize, extern "system" fn(*const u16, *mut u16, u32) -> u32>(get);
+            call(name.as_ptr(), buf.as_mut_ptr(), buf.len() as u32)
+        } as usize;
+        if n != 0 && n < buf.len() {
+            let units = &buf[..n];
+            let mut i = 0;
+            while i < units.len() && (units[i] == b' ' as u16 || units[i] == b'\t' as u16) {
+                i += 1;
+            }
+            if i + 2 <= units.len() && units[i] == b'0' as u16 && (units[i + 1] == b'x' as u16 || units[i + 1] == b'X' as u16) {
+                i += 2;
+            }
+            let (mut value, mut any) = (0usize, false);
+            while i < units.len() {
+                let Some(d) = hex(units[i]) else { break };
+                value = value.wrapping_mul(16).wrapping_add(d);
+                any = true;
+                i += 1;
+            }
+            if any {
+                return value;
+            }
+        }
+    }
+    // SAFETY: the host's GetModuleHandleW(NULL) gives the game's image outside FDS.
+    (unsafe { GetModuleHandleW(core::ptr::null()) }) as usize
+}
+
 /// The DLL's entry point (build.rs: `/ENTRY`). On process attach: the game's image is mapped and
 /// its imports bound, its entry point not run yet; start truekeys on it, as the patched exe's
 /// entry stub does. Another build: only the forwarding.
@@ -144,7 +197,11 @@ unsafe fn patched(base: usize) -> bool {
 pub extern "system" fn truekeys_dll_main(_module: *mut c_void, reason: u32, _reserved: *mut c_void) -> i32 {
     const DLL_PROCESS_ATTACH: u32 = 1;
     if reason == DLL_PROCESS_ATTACH {
-        // SAFETY: the host's GetModuleHandleW(NULL) gives the game's image; its header is mapped.
+        // SAFETY: the host's GetModuleHandleW(NULL) gives the game's image, or FDS names the
+        // image it mapped; its header is mapped either way.
+        #[cfg(feature = "asi")]
+        let base = unsafe { asi_game_base() };
+        #[cfg(not(feature = "asi"))]
         let base = unsafe { GetModuleHandleW(core::ptr::null()) } as usize;
         if base != 0 && unsafe { ours_to_start() && supported(base) && !patched(base) } {
             let import_dir = if cfg!(feature = "asi") {
